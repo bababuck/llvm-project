@@ -277,6 +277,10 @@ InstructionCost RISCVTTIImpl::getIntImmCostInst(unsigned Opcode, unsigned Idx,
         Imm.extractBits(ST->getXLen(), 0).isPowerOf2() &&
         Imm.extractBits(ST->getXLen(), ST->getXLen()).isPowerOf2())
       return TTI::TCC_Free;
+    // Cases where Imm = (2^N +/- 2^M) will be lowered to Add/Sub of shifts by immediates
+    if (APInt ImmLowBit = Imm & (-Imm);
+        (Imm + ImmLowBit).isPowerOf2() || (Imm - ImmLowBit).isPowerOf2())
+      return TTI::TCC_Free;
     // FIXME: There is no MULI instruction.
     Takes12BitImm = true;
     break;

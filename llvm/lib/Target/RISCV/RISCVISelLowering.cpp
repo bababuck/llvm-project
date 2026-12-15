@@ -21393,6 +21393,72 @@ static SDValue getShlAddShlAdd(SDNode *N, SelectionDAG &DAG, unsigned ShX,
   return DAG.getNode(ISD::SHL, DL, VT, ShlAdd, DAG.getConstant(Shift, DL, VT));
 }
 
+static SDValue expandMulToParallelShlAdd(SDNode *Node, SelectionDAG &DAG,
+                                         uint64_t MulAmt) {
+  struct MulExpansion {
+    int64_t Addend;
+    unsigned Shift;
+    unsigned Divisor;
+  } Expansion;
+  switch (MulAmt) {
+  default:
+    return SDValue();
+  case 39:
+    Expansion = {3, 2, 9};
+    break;
+  case 43:
+    Expansion = {3, 3, 5};
+    break;
+  case 70:
+    Expansion = {64, 1, 3};
+    break;
+  case 71:
+    Expansion = {-1, 3, 9};
+    break;
+  case 75:
+    Expansion = {3, 3, 9};
+    break;
+  case 77:
+    Expansion = {5, 3, 9};
+    break;
+  }
+
+  EVT ValueType = Node->getValueType(0);
+  if (ValueType == MVT::i64 && any_of(Node->users(), [](const SDNode *User) {
+        return User->getOpcode() == ISD::SIGN_EXTEND_INREG &&
+               cast<VTSDNode>(User->getOperand(1))->getVT() == MVT::i32;
+      }))
+    return SDValue();
+
+  SDLoc Location(Node);
+  SDValue Input = Node->getOperand(0);
+  SDValue Other;
+  if (Expansion.Addend == -1) {
+    Other = DAG.getNegative(Input, Location, ValueType);
+  } else if (Expansion.Addend == 3 || Expansion.Addend == 5 ||
+             Expansion.Addend == 9) {
+    Other = DAG.getNode(RISCVISD::SHL_ADD, Location, ValueType, Input,
+                        DAG.getTargetConstant(Log2_64(Expansion.Addend - 1),
+                                              Location, ValueType),
+                        Input);
+  } else if (isPowerOf2_64(Expansion.Addend) &&
+             Log2_64(Expansion.Addend) < ValueType.getSizeInBits()) {
+    Other = DAG.getNode(ISD::SHL, Location, ValueType, Input,
+                        DAG.getShiftAmountConstant(Log2_64(Expansion.Addend),
+                                                   ValueType, Location));
+  } else {
+    return SDValue();
+  }
+  SDValue ShlAdd =
+      DAG.getNode(RISCVISD::SHL_ADD, Location, ValueType, Input,
+                  DAG.getTargetConstant(Log2_64(Expansion.Divisor - 1),
+                                        Location, ValueType),
+                  Input);
+  return DAG.getNode(
+      RISCVISD::SHL_ADD, Location, ValueType, ShlAdd,
+      DAG.getTargetConstant(Expansion.Shift, Location, ValueType), Other);
+}
+
 static SDValue expandMulToShlAddShlAdd(SDNode *N, SelectionDAG &DAG,
                                        uint64_t MulAmt, unsigned Shift) {
   switch (MulAmt) {
@@ -21535,6 +21601,10 @@ static SDValue expandMul(SDNode *N, SelectionDAG &DAG,
     return expandMulByNegPowTwo(N, DAG, MulAmt);
   if (SDValue V = expandMulToAddOrSubOfShl(N, DAG, MulAmt))
     return V;
+
+  if (Subtarget.hasShlAdd(3))
+    if (SDValue Expanded = expandMulToParallelShlAdd(N, DAG, MulAmt))
+      return Expanded;
 
   if (!Subtarget.hasStdExtZmmul())
     return expandMulToNAFSequence(N, DAG, MulAmt);
